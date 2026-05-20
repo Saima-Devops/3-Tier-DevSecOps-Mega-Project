@@ -1,0 +1,194 @@
+pipeline {
+    agent any
+
+    tools {
+        nodejs 'NodeJs25'
+    }
+
+    environment {
+
+        SCANNER_HOME = tool 'sonar-scanner'
+
+        PATH = "/usr/local/bin:/usr/bin:/bin:${env.PATH}"
+
+        GITLEAKS = '/usr/local/bin/gitleaks'
+
+        DOCKER = '/usr/local/bin/docker'
+
+        BACKEND_IMAGE = 'saim2026/backend-3-tier:latest'
+
+        FRONTEND_IMAGE = 'saim2026/frontend-3-tier:latest'
+    }
+
+    stages {
+
+        stage('Git Checkout') {
+            steps {
+
+                git branch: 'main',
+                url: 'https://github.com/Saima-Devops/3-Tier-DevSecOps-Mega-Project.git'
+            }
+        }
+
+        stage('Frontend Compilation') {
+            steps {
+
+                dir('client') {
+
+                    sh 'find . -name "*.js" -exec node --check {} +'
+                }
+            }
+        }
+
+        stage('Backend Compilation') {
+            steps {
+
+                dir('api') {
+
+                    sh 'find . -name "*.js" -exec node --check {} +'
+                }
+            }
+        }
+
+        stage('Install Frontend Dependencies') {
+            steps {
+
+                dir('client') {
+
+                    sh 'npm install'
+                }
+            }
+        }
+
+        stage('Install Backend Dependencies') {
+            steps {
+
+                dir('api') {
+
+                    sh 'npm install'
+                }
+            }
+        }
+
+        stage('Gitleaks Scan') {
+            steps {
+
+                sh '$GITLEAKS detect --source ./client --exit-code 1'
+
+                sh '$GITLEAKS detect --source ./api --exit-code 1'
+            }
+        }
+
+        stage('SonarQube Analysis') {
+            steps {
+
+                withSonarQubeEnv('sonar') {
+
+                    sh '''
+                    $SCANNER_HOME/bin/sonar-scanner \
+                    -Dsonar.projectName=scanner-project \
+                    -Dsonar.projectKey=scanner-project \
+                    -Dsonar.sources=.
+                    '''
+                }
+            }
+        }
+
+        stage('Quality Gate Check') {
+            steps {
+
+                timeout(time: 1, unit: 'HOURS') {
+
+                    waitForQualityGate abortPipeline: false
+                }
+            }
+        }
+
+        stage('Trivy File System Scan') {
+            steps {
+
+                sh 'trivy --version'
+
+                sh 'trivy fs --format table -o fs-report.txt .'
+            }
+        }
+
+        stage('Pull Docker Images From DockerHub') {
+            steps {
+
+                withCredentials([usernamePassword(
+                    credentialsId: 'docker-creds',
+                    usernameVariable: 'DOCKER_USER',
+                    passwordVariable: 'DOCKER_TOKEN'
+                )]) {
+
+                    sh '''
+                    echo $DOCKER_TOKEN | $DOCKER login \
+                    --username $DOCKER_USER \
+                    --password-stdin
+                    '''
+
+                    sh '$DOCKER pull $BACKEND_IMAGE'
+
+                    sh '$DOCKER pull $FRONTEND_IMAGE'
+                }
+            }
+        }
+
+        stage('Trivy Backend Image Scan') {
+            steps {
+
+                sh '''
+                trivy image \
+                --format table \
+                -o backend-image-report.txt \
+                $BACKEND_IMAGE
+                '''
+            }
+        }
+
+        stage('Trivy Frontend Image Scan') {
+            steps {
+
+                sh '''
+                trivy image \
+                --format table \
+                -o frontend-image-report.txt \
+                $FRONTEND_IMAGE
+                '''
+            }
+        }
+
+        stage('Manual Approval for Production') {
+            steps {
+
+                timeout(time: 1, unit: 'HOURS') {
+
+                    input message: 'Approve deployment to PRODUCTION?',
+                    ok: 'Deploy'
+                }
+            }
+        }
+
+        stage('Docker Deploy via Compose') {
+            steps {
+
+                sh 'pwd'
+
+                sh 'ls -la'
+
+                sh 'find . -name "docker-compose.yml"'
+
+                sh '$DOCKER compose -f docker-compose.yml up -d'
+            }
+        }
+    }
+
+    post {
+
+        always {
+
+            archiveArtifacts artifacts: '*.txt', fingerprint: true
+        }
+    }
+}
